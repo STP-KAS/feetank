@@ -1,0 +1,89 @@
+// feetank: a rate-limited fee budget for apps that auto-raise fees.
+//
+// One covenant UTXO holds an app's fee budget. Four roles can spend it:
+//   hot key  - draw(): at most `cap` sompi, only when the tank UTXO is at
+//              least `window` DAA old. One draw per window, no bursts.
+//   anyone   - sponsor(): pay at most `sponsor_cap` sompi of the fee of a
+//              transaction that also spends the `sponsor_cov` covenant. The
+//              sponsored amount must leave as fee; nobody can pocket it.
+//              Shares the same window as draw().
+//   anyone   - topup(): add at least `min_topup` sompi. State is unchanged.
+//   cold key - rekey(): replace any parameter (new hot key after a leak,
+//              new cap or window), close(): take everything.
+//
+// draw() and sponsor() never take the tank below `floor`.
+
+const int MAX_TX_INPUTS = 6;
+const int MAX_TX_OUTPUTS = 6;
+
+state TankState {
+    pubkey hot;
+    pubkey cold;
+    int cap;
+    int window;
+    int floor;
+    int min_topup;
+    int sponsor_cap;
+    byte[32] sponsor_cov;
+}
+
+actor Tank owns TankState {
+    entry draw(int amount, sig hot_sig) emits next: Tank {
+        require(amount > 0);
+        require(amount <= cap);
+        require(this.ageDaa >= window);
+        require(checkSig(hot_sig, hot));
+        require(next.value == self.value - amount);
+        require(next.value >= floor);
+        become next <- self;
+    }
+
+    entry sponsor(int amount) emits next: Tank {
+        require(sponsor_cap > 0);
+        require(amount > 0);
+        require(amount <= sponsor_cap);
+        require(this.ageDaa >= window);
+        // The sponsored transaction must also spend the target covenant.
+        require(OpCovInputCount(sponsor_cov) > 0);
+        require(next.value == self.value - amount);
+        require(next.value >= floor);
+
+        // The released sompi must be burnt as fee: inputs - outputs >= amount.
+        require(tx.inputs.length <= MAX_TX_INPUTS);
+        require(tx.outputs.length <= MAX_TX_OUTPUTS);
+        int total_in = 0;
+        for (i, 0, tx.inputs.length, MAX_TX_INPUTS) {
+            total_in = total_in + tx.inputs[i].value;
+        }
+        int total_out = 0;
+        for (j, 0, tx.outputs.length, MAX_TX_OUTPUTS) {
+            total_out = total_out + tx.outputs[j].value;
+        }
+        require(total_in - total_out >= amount);
+        become next <- self;
+    }
+
+    entry topup() emits next: Tank {
+        require(next.value >= self.value + min_topup);
+        become next <- self;
+    }
+
+    entry rekey(TankState next_state, sig cold_sig) emits next: Tank {
+        require(checkSig(cold_sig, cold));
+        require(next_state.cap >= 0);
+        require(next_state.window >= 0);
+        require(next_state.floor >= 0);
+        require(next_state.min_topup >= 0);
+        require(next_state.sponsor_cap >= 0);
+        unrestricted(next.value);
+        become next <- Tank(next_state);
+    }
+
+    entry close(sig cold_sig) emits none {
+        require(checkSig(cold_sig, cold));
+    }
+}
+
+app FeeTank {
+    actor Tank;
+}
